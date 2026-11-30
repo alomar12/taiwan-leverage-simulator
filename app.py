@@ -8,10 +8,11 @@ import requests
 import numpy as np
 import pandas as pd
 import streamlit as st
-import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="台灣50正2再平衡模擬器 v2.0", layout="wide")
+from data_sources import refresh_all, atomic_csv, completed_taiwan_date
+
+st.set_page_config(page_title="台灣50正2再平衡模擬器 v2.2", layout="wide")
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
@@ -156,7 +157,7 @@ def save_local_fng(df: pd.DataFrame):
            .sort_values("Date")
     )
     out["Date"] = out["Date"].dt.strftime("%Y-%m-%d")
-    out.to_csv(FNG_FILE, index=False, encoding="utf-8-sig")
+    atomic_csv(out, FNG_FILE)
     st.cache_data.clear()
 
 
@@ -235,6 +236,7 @@ def align_fng_to_taiwan_dates(tw_dates, fng_df):
         right_on="FNGDate",
         direction="backward",
         allow_exact_matches=False,
+        tolerance=pd.Timedelta(days=7),
     )
     return merged.set_index("TWDate")
 
@@ -307,7 +309,7 @@ def save_local_database(df: pd.DataFrame):
         out.drop_duplicates(["Date", "Symbol"], keep="last")
            .sort_values(["Symbol", "Date"])
     )
-    out.to_csv(DB_FILE, index=False, encoding="utf-8-sig")
+    atomic_csv(out, DB_FILE)
     st.cache_data.clear()
 
 
@@ -333,49 +335,6 @@ def merge_database(old: pd.DataFrame, new: pd.DataFrame):
     )
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def download_yahoo_long(symbol_key: str, start: str, end: str):
-    info = SYMBOLS[symbol_key]
-    end_dt = pd.Timestamp(end) + pd.Timedelta(days=1)
-
-    raw = yf.download(
-        info["ticker"],
-        start=start,
-        end=end_dt.strftime("%Y-%m-%d"),
-        auto_adjust=False,
-        progress=False,
-        actions=False,
-        threads=False,
-    )
-    if raw is None or raw.empty:
-        raise RuntimeError(f"{info['ticker']} 無法取得資料")
-
-    def get_col(name):
-        if isinstance(raw.columns, pd.MultiIndex):
-            if name not in raw.columns.get_level_values(0):
-                return None
-            x = raw[name]
-            if isinstance(x, pd.DataFrame):
-                x = x.iloc[:, 0]
-            return x
-        if name not in raw.columns:
-            return None
-        return raw[name]
-
-    close = get_col("Close")
-    adj = get_col("Adj Close")
-    if close is None:
-        raise RuntimeError(f"{info['ticker']} 缺少 Close 欄位")
-    if adj is None:
-        adj = close.copy()
-
-    out = pd.DataFrame({
-        "Date": pd.to_datetime(close.index).tz_localize(None),
-        "Symbol": symbol_key,
-        "Close": pd.to_numeric(close.values, errors="coerce"),
-        "AdjClose": pd.to_numeric(adj.values, errors="coerce"),
-    })
-    return out.dropna(subset=["Date", "Close"]).reset_index(drop=True)
 
 
 def database_status(db: pd.DataFrame):
@@ -492,7 +451,7 @@ def ensure_official_taiex_history(db: pd.DataFrame, start="1999-01-01", end=None
     將 TAIEX 1999 起缺少的月份，以證交所官方資料補入。
     已存在的月份不再下載。
     """
-    end = pd.Timestamp(end or date.today().isoformat())
+    end = pd.Timestamp(end or completed_taiwan_date())
     start = pd.Timestamp(start)
 
     existing = db.loc[db["Symbol"] == "TAIEX", ["Date"]].copy()
@@ -539,61 +498,11 @@ def ensure_official_taiex_history(db: pd.DataFrame, start="1999-01-01", end=None
 
 
 def update_database(db: pd.DataFrame, full_rebuild=False, end=None):
-    """
-    混合資料源：
-    - TAIEX：Yahoo 只作快速補近期；1999起完整歷史由 TWSE 官方逐月補齊。
-    - 0050 / 00631L：Yahoo Finance，主要用途是保留 Adj Close。
-    """
-    end = end or date.today().isoformat()
-
-    if full_rebuild:
-        base = empty_database()
-    else:
-        base = db.copy()
-
-    all_new = []
-    keys = ["0050", "00631L", "TAIEX"]
-    prog = st.progress(0)
-
-    for i, key in enumerate(keys, start=1):
-        info = SYMBOLS[key]
-        if full_rebuild or base.empty:
-            # TAIEX 的早期歷史由 TWSE 官方負責；Yahoo只抓較近期資料，
-            # 可顯著降低 Yahoo 長區間失敗造成的影響。
-            if key == "TAIEX":
-                start = "2009-01-01"
-            else:
-                start = info["start"]
-        else:
-            x = base.loc[base["Symbol"] == key]
-            if x.empty:
-                start = "2009-01-01" if key == "TAIEX" else info["start"]
-            else:
-                start = (x["Date"].max() - pd.Timedelta(days=14)).strftime("%Y-%m-%d")
-
-        try:
-            new = download_yahoo_long(key, start, end)
-            all_new.append(new)
-        except Exception:
-            # Yahoo掛掉不阻止TAIEX官方歷史補齊；
-            # 0050/00631L若已有本地資料也可繼續使用。
-            pass
-
-        prog.progress(i / len(keys))
-
-    prog.empty()
-
-    if all_new:
-        fresh = pd.concat(all_new, ignore_index=True)
-        base = merge_database(base, fresh)
-
-    # 最重要：TAIEX 1999年至今缺漏月份，以證交所官方資料補齊。
-    base, _ = ensure_official_taiex_history(
-        base, start="1999-01-01", end=end
+    # Both legacy market buttons use full-history updates. Never splice adjusted tails.
+    st.session_state["sync_report_v22"] = sync_latest_sources(
+        db, get_local_fng(), as_of=end, include_fng=False
     )
-
-    save_local_database(base)
-    return base
+    return get_local_database()
 
 
 # ============================================================
@@ -1980,11 +1889,141 @@ def render_transition_heatmap(matrix_df, metric, key):
 
 
 # ============================================================
+# v2.2：最新資料同步與歷史大跌事件研究
+# ============================================================
+def sync_latest_sources(db, fng_db, as_of=None, include_fng=True):
+    # The updater validates each source before replacing its stored history.
+    report = refresh_all(DATA_DIR, as_of=as_of, include_fng=include_fng)
+    st.cache_data.clear()
+    return report
+
+
+def render_latest_data(db, fng):
+    columns = st.columns(4)
+    for col, symbol in zip(columns[:3], ["TAIEX", "0050", "00631L"]):
+        rows = db.loc[db["Symbol"] == symbol].sort_values("Date")
+        with col:
+            if rows.empty:
+                st.metric(SYMBOLS[symbol]["label"], "尚無資料")
+            else:
+                latest = rows.iloc[-1]
+                st.metric(SYMBOLS[symbol]["label"], f"{latest.Close:,.2f}")
+                st.caption(f"資料日 {latest.Date:%Y-%m-%d}")
+    with columns[3]:
+        if fng.empty:
+            st.metric("CNN F&G", "尚無資料")
+        else:
+            latest = fng.sort_values("Date").iloc[-1]
+            st.metric("CNN F&G", f"{latest.FearGreed:.2f}")
+            st.caption(f"美國來源日 {latest.Date:%Y-%m-%d}｜{latest.Rating}")
+    st.caption("行情採收盤資料；F&G 為美股情緒，回測僅使用台灣交易日前已知的數值。")
+
+
+def identify_bear_episodes(level, threshold=.20, reset_mode="低點反彈確認新一輪", rebound=.20):
+    """Non-overlapping peak-to-trough episodes; dates are closing-price observations.
+    A recovery/rebound confirms the trough only retrospectively. Unconfirmed last episode is retained.
+    """
+    x = level.dropna().sort_index()
+    x = x[~x.index.duplicated(keep="last")]
+    x = x[x > 0]
+    if x.empty: return pd.DataFrame()
+    peak = low = 0
+    breach = None
+    rows=[]
+    def record(end, confirmed):
+        rows.append(dict(Peak=x.index[peak], Breach=x.index[breach], Trough=x.index[low],
+                         Confirmation=x.index[end] if confirmed else pd.NaT,
+                         PeakValue=float(x.iloc[peak]), TroughValue=float(x.iloc[low]),
+                         Drawdown=float(x.iloc[low]/x.iloc[peak]-1), Confirmed=confirmed))
+    for i in range(1,len(x)):
+        v=x.iloc[i]
+        if breach is None:
+            if v >= x.iloc[peak]: peak=low=i
+            elif v/x.iloc[peak]-1 <= -threshold+1e-12:
+                breach=low=i
+        else:
+            if v < x.iloc[low]: low=i
+            done = v >= x.iloc[peak] if reset_mode=="回到前高才結束" else v/x.iloc[low]-1 >= rebound-1e-12
+            if done:
+                record(i,True)
+                peak=low=i; breach=None
+    if breach is not None: record(len(x)-1,False)
+    return pd.DataFrame(rows)
+
+
+def bear_event_statistics(level, fng, episodes):
+    """F&G strictly before each Taiwan session, no later value imputed."""
+    x=level.dropna().sort_index(); x=x[~x.index.duplicated(keep="last")]; x=x[x>0]
+    aligned=align_fng_to_taiwan_dates(x.index,fng)
+    out=[]; detail=[]
+    for j,e in episodes.iterrows():
+        row=e.to_dict(); peak=x.index.get_loc(e.Peak); low=x.index.get_loc(e.Trough)
+        locations=[("高點前20日",peak-20),("高點前5日",peak-5),("高點",peak),("首次跌破門檻",x.index.get_loc(e.Breach)),("低點",low)]+[(f"低點後{h}日",low+h) for h in [5,10,20,60,120]]
+        for label,i in locations:
+            if 0<=i<len(x):
+                a=aligned.iloc[i]; score=a.FearGreed
+                row[label]=score
+                detail.append(dict(事件=j+1,階段=label,台股日期=x.index[i],台股收盤=x.iloc[i],FNG=score,FNG來源日期=a.FNGDate,來源=a.Source,相對低點報酬=x.iloc[i]/x.iloc[low]-1))
+            else: row[label]=np.nan
+        before=aligned.iloc[max(0,peak-20):peak]
+        row["高點前20日F&G平均"]=before.FearGreed.mean()
+        segment=aligned.iloc[peak:low+1].FearGreed.dropna()
+        row["下跌期間F&G最低"]=segment.min() if not segment.empty else np.nan
+        row["F&G最低日期"]=segment.idxmin() if not segment.empty else pd.NaT
+        row["F&G最低領先低點交易日"]=low-x.index.get_loc(segment.idxmin()) if not segment.empty else np.nan
+        for cut,label in [(25,"恐懼"),(45,"中性"),(55,"貪婪"),(75,"極度貪婪")]:
+            post=aligned.iloc[low+1:low+121].FearGreed
+            hits=post[post>=cut]
+            row[f"低點後首次達{label}交易日"]=x.index.get_loc(hits.index[0])-low if not hits.empty else np.nan
+        out.append(row)
+    return pd.DataFrame(out),pd.DataFrame(detail)
+
+
+def render_bear_research(db,fng):
+    st.subheader("1999年至今｜大跌事件與 CNN Fear & Greed")
+    level=symbol_frame(db,"TAIEX")["Close"].dropna().sort_index()
+    if level.empty:
+        st.warning("請先在資料管理建立 TAIEX。即使沒有 F&G，仍可列出大跌事件。")
+        return
+    st.caption(f"本地 TAIEX：{level.index.min().date()} 至 {level.index.max().date()}；以收盤價格、不含股息計算。")
+    if level.index.min()>pd.Timestamp("1999-01-31"): st.warning("TAIEX 未涵蓋1999年起完整歷史，請補齊後再研究。")
+    if fng.empty: st.warning("F&G 尚未建立，情緒欄位留空。")
+    else: st.caption(f"F&G 本地資料：{fng.Date.min().date()} 至 {fng.Date.max().date()}；只使用台灣交易日前已知、最多7曆日內的美國數值。")
+    c1,c2,c3=st.columns(3)
+    threshold=c1.slider("大跌門檻（%）",10,50,20,1,key="bear_threshold")/100
+    mode=c2.selectbox("事件結束方式",["低點反彈確認新一輪","回到前高才結束"],key="bear_mode")
+    rebound=c3.slider("低點反彈確認門檻（%）",10,50,20,5,key="bear_rebound",disabled=mode=="回到前高才結束")/100
+    st.caption("反彈模式：跌達門檻後追蹤最低點，反彈達指定幅度才確認低點，並重新追蹤下一輪高點；回前高模式可能把多年熊市合成一次。最後未確認的事件仍列入，標記為進行中。")
+    ep=identify_bear_episodes(level,threshold,mode,rebound)
+    if ep.empty: st.info("沒有符合條件的事件。"); return
+    summary,detail=bear_event_statistics(level,fng,ep)
+    cols=["Peak","Breach","Trough","Drawdown","Confirmation","高點前20日F&G平均","高點前5日","高點","首次跌破門檻","下跌期間F&G最低","F&G最低領先低點交易日","低點","低點後5日","低點後20日","低點後60日","低點後120日","低點後首次達恐懼交易日","低點後首次達中性交易日","低點後首次達貪婪交易日"]
+    view=summary[cols].rename(columns={"Peak":"前高日","Breach":"首次跌達門檻日","Trough":"最低日","Drawdown":"最大跌幅","Confirmation":"確認日"})
+    view.insert(0,"狀態",np.where(summary.Confirmed,"已確認","進行中"))
+    fmt={c:"{:.1f}" for c in view.select_dtypes(include="number").columns}; fmt["最大跌幅"]="{:.2%}"
+    for c in ["前高日","首次跌達門檻日","最低日","確認日"]: fmt[c]="{:%Y-%m-%d}"
+    st.dataframe(view.style.format(fmt,na_rep="—"),use_container_width=True)
+    st.caption("2011年前無F&G資料，2021/2前為第三方重建；空白代表資料不足或120日內未達門檻，不視為0。低點日期由事後確認，不是即時買進訊號。")
+    choice=st.selectbox("選擇大跌事件",list(range(len(ep))),format_func=lambda i:f"{ep.iloc[i].Peak:%Y/%m/%d} → {ep.iloc[i].Trough:%Y/%m/%d}（{ep.iloc[i].Drawdown:.1%}）",key="bear_event_choice")
+    e=ep.iloc[choice]; idx=level.index; a=max(0,idx.get_loc(e.Peak)-20); b=min(len(idx),idx.get_loc(e.Trough)+121)
+    path=level.iloc[a:b]; f=align_fng_to_taiwan_dates(path.index,fng)
+    fig=go.Figure()
+    fig.add_trace(go.Scatter(x=path.index,y=100*path/e.PeakValue,name="TAIEX（前高=100）"))
+    fig.add_trace(go.Scatter(x=f.index,y=f.FearGreed,name="F&G（右軸）",yaxis="y2",customdata=f.FNGDate.astype(str),hovertemplate="%{y:.1f}<br>來源日 %{customdata}<extra>F&G</extra>"))
+    for dt,lab in [(e.Peak,"前高"),(e.Breach,"跌達門檻"),(e.Trough,"低點")]:
+        fig.add_trace(go.Scatter(x=[dt],y=[100*level.loc[dt]/e.PeakValue],name=lab,mode="markers",marker=dict(size=12)))
+    fig.update_layout(height=480,hovermode="x unified",yaxis=dict(title="TAIEX（前高=100）"),yaxis2=dict(title="F&G",overlaying="y",side="right",range=[0,100]),legend=dict(orientation="h"))
+    st.plotly_chart(fig,use_container_width=True,key="bear_event_chart")
+    st.dataframe(detail.loc[detail.事件==choice+1].style.format({"FNG":"{:.1f}","台股收盤":"{:,.2f}","相對低點報酬":"{:.2%}"},na_rep="—"),use_container_width=True)
+    st.download_button("下載大跌事件摘要 CSV",summary.to_csv(index=False).encode("utf-8-sig"),"bear_events.csv","text/csv",key="bear_export")
+    st.download_button("下載各階段 F&G 明細 CSV",detail.to_csv(index=False).encode("utf-8-sig"),"bear_fng_detail.csv","text/csv",key="bear_detail_export")
+
+# ============================================================
 # UI
 # ============================================================
-st.title("台灣50正2 × 現金：再平衡與股災壓力測試模擬器 v2.0")
+st.title("台灣50正2 × 現金：再平衡與股災壓力測試模擬器 v2.2")
 st.caption(
-    "v2.0：新增投資期間最低資產統計；可查看最低總資產時的正2／現金，"
+    "v2.2：已附最新歷史資料，核對分割與停牌日；保留最低總資產時的正2／現金，"
     "以及正2與現金各自的歷史最低值與日期。"
 )
 
@@ -2021,6 +2060,21 @@ band = band_pct / 100
 
 status = database_status(db)
 fng_db = get_local_fng()
+render_latest_data(db, fng_db)
+
+with st.sidebar:
+    st.divider()
+    st.markdown("### 最新資料同步")
+    if st.button("一鍵同步行情＋F&G", key="sync_all_v22"):
+        try:
+            with st.spinner("同步各資料來源…"):
+                st.session_state["sync_report_v22"] = sync_latest_sources(db, fng_db)
+            st.rerun()
+        except Exception as e:
+            st.error(f"同步未完成：{e}")
+    if "sync_report_v22" in st.session_state:
+        st.dataframe(st.session_state["sync_report_v22"], use_container_width=True)
+    st.caption("本包已附完整資料；日後同步後可到⑦資料管理下載兩份CSV保存。")
 
 has_required_data = (
     not db.empty and
@@ -2035,7 +2089,11 @@ tabs = st.tabs([
     "⑤ 越跌越買策略",
     "⑥ Fear & Greed研究",
     "⑦ 資料管理",
+    "⑧ 歷史大跌研究",
 ])
+
+with tabs[7]:
+    render_bear_research(db, fng_db)
 
 actual = None
 coef = calibration = vol_q = None
@@ -2357,7 +2415,7 @@ with tabs[1]:
 # ----------------------------
 # ③ 壓力測試
 # ----------------------------
-with tabs[2]:
+def render_stress_v22():
     if not has_required_data:
         st.warning("請先建立本地市場資料庫。")
     else:
@@ -2376,7 +2434,7 @@ with tabs[2]:
             base = actual["twii"]["Close"].loc["2000-01-01":"2002-12-31"].dropna()
             if base.empty or base.index.min() > pd.Timestamp("2000-01-31"):
                 st.error("本地資料庫缺少2000年TAIEX。請到「⑦ 資料管理」按『補齊1999年至今官方TAIEX』。")
-                st.stop()
+                return
             ur = base.pct_change().dropna()
             br = ur.copy()
             st.info("2000年沒有0050與00631L；使用證交所官方TAIEX重建歷史正2，因此屬壓力測試。")
@@ -2384,7 +2442,7 @@ with tabs[2]:
             base = actual["twii"]["Close"].loc["2007-01-01":"2009-12-31"].dropna()
             if base.empty or base.index.min() > pd.Timestamp("2007-01-31"):
                 st.error("本地資料庫缺少2007–2009年TAIEX。請到「⑦ 資料管理」按『補齊1999年至今官方TAIEX』。")
-                st.stop()
+                return
             ur = base.pct_change().dropna()
             br = ur.copy()
             st.info("2008年00631L尚未上市；改用證交所官方TAIEX重建模擬正2，避免0050早期資料來源不完整。")
@@ -2454,6 +2512,10 @@ with tabs[2]:
             ], axis=1))
 
 
+
+with tabs[2]:
+    render_stress_v22()
+
 # ----------------------------
 # ④ 偏差模型
 # ----------------------------
@@ -2485,7 +2547,7 @@ with tabs[3]:
 # ----------------------------
 # ⑤ 越跌越買策略
 # ----------------------------
-with tabs[4]:
+def render_ladder_v22():
     st.subheader("越跌越買到現金用完｜反彈後再平衡")
 
     if not has_required_data:
@@ -2647,7 +2709,7 @@ with tabs[4]:
             ].dropna()
             if mkt.empty or mkt.index.min() > pd.Timestamp("2000-01-31"):
                 st.error("缺少2000年官方TAIEX，請先到「⑦ 資料管理」補齊。")
-                st.stop()
+                return
             uret = mkt.pct_change().fillna(0)
             lev_ret_ladder = synthetic_2x_returns(
                 uret, coef, calibration, vol_q, "校準平均", 42
@@ -2663,7 +2725,7 @@ with tabs[4]:
             ].dropna()
             if mkt.empty or mkt.index.min() > pd.Timestamp("2007-01-31"):
                 st.error("缺少2007–2009官方TAIEX，請先到「⑦ 資料管理」補齊。")
-                st.stop()
+                return
             uret = mkt.pct_change().fillna(0)
             lev_ret_ladder = synthetic_2x_returns(
                 uret, coef, calibration, vol_q, "校準平均", 42
@@ -2840,6 +2902,10 @@ with tabs[4]:
                     "若先回到本輪前高，尚未完成的部分會一次恢復原始配置。"
                 )
 
+
+
+with tabs[4]:
+    render_ladder_v22()
 
 # ----------------------------
 # ⑥ Fear & Greed 研究
@@ -3208,10 +3274,19 @@ with tabs[6]:
     st.subheader("本地市場資料庫")
     st.write(
         "一般回測只讀取 GitHub 專案內的 `data/market_daily.csv`。"
-        "只有你在這個頁面按下更新按鈕時，才會連 Yahoo Finance。"
+        "更新時讀取 FinMind 每日成交／配息、證交所近期官方資料與 F&G 公開鏡像。"
     )
 
     st.dataframe(status, use_container_width=True)
+    if st.button("一鍵同步行情＋F&G（保留既有資料）", key="sync_all_data_v22"):
+        try:
+            with st.spinner("同步各資料來源…"):
+                st.session_state["sync_report_v22"] = sync_latest_sources(db, fng_db)
+            st.rerun()
+        except Exception as e:
+            st.error(f"同步未完成：{e}")
+    if "sync_report_v22" in st.session_state:
+        st.dataframe(st.session_state["sync_report_v22"],use_container_width=True)
 
     taiex_rows = db.loc[db["Symbol"] == "TAIEX"].copy() if not db.empty else empty_database()
     if taiex_rows.empty:
@@ -3233,15 +3308,15 @@ with tabs[6]:
         st.warning("目前資料庫是空的。第一次部署後，請按「建立完整歷史資料庫」。")
     else:
         latest = db["Date"].max()
-        st.success(f"本地資料庫目前最新日期：{latest.date().isoformat()}")
+        st.success(f"本地資料庫中最新日期：{latest.date().isoformat()}")
 
     c1, c2, c3 = st.columns(3)
     with c1:
         if st.button("建立／重建完整資料庫", type="primary"):
             try:
-                with st.spinner("建立資料庫並以證交所官方資料補齊TAIEX…"):
+                with st.spinner("重新下載完整行情並核對證交所…"):
                     db = update_database(db, full_rebuild=True)
-                st.success("完整歷史資料庫已建立。")
+                st.info("同步結果請查看各來源的結果與截止日期。")
                 st.rerun()
             except Exception as e:
                 st.error(f"建立資料庫失敗：{e}")
@@ -3251,7 +3326,7 @@ with tabs[6]:
             try:
                 with st.spinner("更新近期資料並檢查TAIEX月份缺漏…"):
                     db = update_database(db, full_rebuild=False)
-                st.success("資料庫已更新。")
+                st.info("同步結果請查看各來源的結果與截止日期。")
                 st.rerun()
             except Exception as e:
                 st.error(f"更新失敗：{e}")
@@ -3261,7 +3336,7 @@ with tabs[6]:
             try:
                 with st.spinner("從證交所官方逐月補齊缺少的TAIEX月份…"):
                     db, added = ensure_official_taiex_history(
-                        db, start="1999-01-01", end=date.today().isoformat()
+                        db, start="1999-01-01", end=completed_taiwan_date()
                     )
                     save_local_database(db)
                 st.success(f"TAIEX補齊完成，本次新增／補入 {added:,} 筆交易日資料。")
@@ -3310,6 +3385,9 @@ with tabs[6]:
         )
 
     st.divider()
+    st.markdown("### 資料口徑")
+    st.write("ETF 的 Close 已按官方分割比率統一單位；AdjClose 使用除息日收盤價再投資的含息序列。停牌日不建立假成交紀錄。加權指數為不含股息的價格指數。")
+    st.caption("FinMind 提供完整成交及配息歷史；證交所官方資料優先。0050 於2025/6/18恢復交易，1拆4；00631L於2026/3/31恢復交易，1拆22。新分割需先核對公告，價格異常時保留原資料。")
     st.markdown("### CNN Fear & Greed 資料庫")
 
     if fng_db.empty:
@@ -3332,8 +3410,13 @@ with tabs[6]:
 
     if st.button("建立／更新 Fear & Greed", type="secondary"):
         try:
-            with st.spinner("下載 Fear & Greed canonical dataset…"):
-                fresh_fng = download_fng_combined()
+            with st.spinner("下載並驗證 Fear & Greed 完整歷史…"):
+                from data_sources import parse_fng
+                download_fng_combined.clear()
+                downloaded = download_fng_combined().rename(columns={"FearGreed": "Fear Greed"})
+                fresh_fng = parse_fng(downloaded.to_csv(index=False), completed_taiwan_date())
+                if not set(fng_db["Date"]).issubset(set(fresh_fng["Date"])):
+                    raise ValueError("來源缺少既有日期，保留原資料")
                 save_local_fng(fresh_fng)
             st.success(
                 f"Fear & Greed 已更新：{fresh_fng['Date'].min().date()} ～ "
@@ -3396,6 +3479,6 @@ with tabs[6]:
 
 st.divider()
 st.caption(
-    "v2.0：新增1999年至今長期模擬回測與可調投資開始日期；越跌越買與反彈分批減碼功能仍保留。"
+    "v2.2：完整資料更新、官方分割處理與除息日再投資；既有策略及研究頁籤保留。"
     "歷史回測與模型最佳化均不代表未來報酬。"
 )

@@ -1,0 +1,92 @@
+{
+  "as_of_taiwan_date": "2026-11-30",
+  "version": "2.2",
+  "sources": [
+    {
+      "symbol": "TAIEX",
+      "start": "1999-01-05",
+      "end": "2026-11-30",
+      "rows": 6913,
+      "last_close": 41119.55,
+      "source": "FinMind TaiwanStockPrice with TWSE official-price overrides",
+      "finmind_source_sha256": "3ac316ce64023792962f06d39cfe1f63093c7abe010946cbc17b7a3ce54dec08",
+      "official_rows": 1275
+    },
+    {
+      "symbol": "0050",
+      "start": "2003-06-30",
+      "end": "2026-11-30",
+      "rows": 5761,
+      "last_close": 96.9,
+      "source": "FinMind TaiwanStockPrice with TWSE official-price overrides",
+      "finmind_source_sha256": "f28e9c804e0875c1572046e57cb322cc6641c42eee8ff8bd9a4ba2433a76fd7d",
+      "official_rows": 96
+    },
+    {
+      "symbol": "00631L",
+      "start": "2014-10-31",
+      "end": "2026-11-30",
+      "rows": 2942,
+      "last_close": 27.73,
+      "source": "FinMind TaiwanStockPrice with TWSE official-price overrides",
+      "finmind_source_sha256": "cbe329e34a2e5ed2efcddee13ddf9f8717b5c4524539e3ffc991ef420225c81d",
+      "official_rows": 123
+    },
+    {
+      "symbol": "CNN F&G",
+      "start": "2011-01-03",
+      "end": "2026-11-27",
+      "rows": 3978,
+      "last_value": 24.8857142857143,
+      "source": "https://raw.githubusercontent.com/whit3rabbit/fear-greed-data/main/fear-greed.csv"
+    }
+  ],
+  "urls": {
+    "FinMind": "https://api.finmindtrade.com/api/v4/data",
+    "TWSE_TAIEX": "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST",
+    "TWSE_ETF": "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY",
+    "FNG": "https://raw.githubusercontent.com/whit3rabbit/fear-greed-data/main/fear-greed.csv",
+    "split_announcements": {
+      "0050": "https://wwwc.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250617&fund=0050&seq=1&type=all",
+      "00631L": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260330&fund=00631L&seq=1&type=all"
+    }
+  },
+  "files": {
+    "dividends_0050.csv": "4234f6c431e9f4340c3f366a50021d20af9a6c4b4f99c5c584a7f90a5f2301c6",
+    "dividends_00631L.csv": "9deedff8221f1c21a7c88a9898f14e5dd664f3fc1f940e4e05f734297f5cdaf3",
+    "fear_greed_daily.csv": "646a703b7136113bde8d866d3eb69f085703e641dfc088d1c9aa04e138218b8e",
+    "last_sync_report.csv": "354061ac6b480328292e7a768e698c9c616524d92d6b0763ce380369a58218ad",
+    "market_daily.csv": "9c095e6483f1d6b6d1028e37060988057504e5e2e5bc322fc6d1f2c97dcf1cc5",
+    "official_prices.csv": "bdb166e4eee8b81af26d4c2767ee02e1724e6690eb4da04a09de133e1a41759f"
+  },
+  "validation": {
+    "network_sync": "all four sources succeeded",
+    "unit_tests": 7,
+    "bear_research_tests": "passed",
+    "ui": {
+      "tabs": 8,
+      "exceptions": 0,
+      "errors": 0,
+      "15_percent_episodes": 21,
+      "latest_event": "2026/10/06 → 2026/11/20（-27.7%）",
+      "latest_metrics": [
+        [
+          "台灣加權指數",
+          "41,119.55"
+        ],
+        [
+          "元大台灣50",
+          "96.90"
+        ],
+        [
+          "元大台灣50正2",
+          "27.73"
+        ],
+        [
+          "CNN F&G",
+          "24.89"
+        ]
+      ]
+    }
+  }
+}
